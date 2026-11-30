@@ -1064,6 +1064,29 @@ class JobDatabase:
             await db.commit()
             return cursor.rowcount > 0
 
+    async def requeue_rejected_jobs(self) -> int:
+        """Reset all REJECTED offers back to NEW for fresh re-evaluation.
+
+        Returns:
+            int: Number of rejected rows transitioned back to NEW.
+        """
+        now_iso = datetime.now(timezone.utc).isoformat()
+        async with self._connect() as db:
+            cursor = await db.execute(
+                """
+                UPDATE jobs
+                SET status = ?, score = NULL, notified_at = NULL, updated_at = ?
+                WHERE status = ?;
+                """,
+                (
+                    JobStatus.NEW.value,
+                    now_iso,
+                    JobStatus.REJECTED.value,
+                ),
+            )
+            await db.commit()
+            return cursor.rowcount
+
     async def mark_job_notified(self, job_id: int) -> bool:
         """Atomically reserve the right to send a Telegram alert for a job.
 

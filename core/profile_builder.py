@@ -11,7 +11,10 @@ from google.genai import types
 
 from config.criteria import SearchCriteria, parse_search_criteria_file
 from config.settings import Settings, get_settings
-from core.circuit_breaker import get_circuit_breaker
+from core.circuit_breaker import (
+    create_genai_client,
+    generate_content_with_cascade,
+)
 
 # Namespaces XML standard OpenXML pour les fichiers Word .docx
 DOCX_NAMESPACE: dict[str, str] = {
@@ -104,16 +107,17 @@ class ProfileBuilder:
             or self.settings.gemini_api_key.get_secret_value()
             or "DUMMY_KEY"
         )
-        self.client = genai.Client(api_key=resolved_key)
+        self.client: genai.Client = create_genai_client(resolved_key)
 
     def is_update_needed(self) -> tuple[bool, Path | None]:
-        """Check if profile.md needs regeneration from the newest resume.
+        """Check if profile.md needs regeneration from resume or criteria changes.
 
         Returns:
             tuple[bool, Path | None]: (needs_update, latest_resume_path).
         """
         resume_file = find_latest_resume(self.settings.profile_dir)
         profile_md = self.settings.candidate_profile_path
+        criteria_file = self.settings.search_criteria_path
 
         # Si aucun CV n'est présent dans le dossier
         if resume_file is None:
@@ -123,8 +127,17 @@ class ProfileBuilder:
         if not profile_md.exists():
             return True, resume_file
 
+        profile_mtime = profile_md.stat().st_mtime
+
         # Si le CV a été modifié plus récemment que profile.md
-        if resume_file.stat().st_mtime > profile_md.stat().st_mtime:
+        if resume_file.stat().st_mtime > profile_mtime:
+            return True, resume_file
+
+        # Si search_criteria.txt a été modifié plus récemment que profile.md
+        if (
+            criteria_file.exists()
+            and criteria_file.stat().st_mtime > profile_mtime
+        ):
             return True, resume_file
 
         return False, resume_file
@@ -212,35 +225,17 @@ class ProfileBuilder:
         )
         contents.append(instructions)
 
-        breaker = get_circuit_breaker()
         raw_models = self.settings.get_gemini_model_cascade()
-        models_to_try = breaker.filter_available_models(raw_models)
-        markdown_text = ""
-        last_err: Exception | None = None
-        for current_model in models_to_try:
-            try:
-                response = await self.client.aio.models.generate_content(
-                    model=current_model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        temperature=0.2,
-                    ),
-                )
-                if response and response.text:
-                    markdown_text = response.text
-                    break
-            except Exception as err:
-                last_err = err
-                breaker.record_failure(current_model, err)
-                print(
-                    f"⚠️ [ProfileBuilder] Échec sur '{current_model}' ({err}), "
-                    "bascule sur le modèle suivant..."
-                )
-
-        if not markdown_text and last_err:
-            raise RuntimeError(
-                f"Failed to generate profile markdown: {last_err}"
-            )
+        response = await generate_content_with_cascade(
+            client=self.client,
+            models_cascade=raw_models,
+            contents=contents,
+            config=types.GenerateContentConfig(temperature=0.2),
+            caller_tag="ProfileBuilder",
+        )
+        markdown_text = str(response.text or "")
+        if not markdown_text:
+            raise RuntimeError("Failed to generate profile markdown: empty text.")
         # Nettoyage d'éventuels backticks de bloc ```markdown
         cleaned = re.sub(
             r"^```markdown\s*", "", markdown_text, flags=re.IGNORECASE

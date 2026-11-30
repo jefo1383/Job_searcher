@@ -14,7 +14,10 @@ from pydantic import BaseModel, Field
 
 from config.criteria import parse_search_criteria_file
 from config.settings import get_settings
-from core.circuit_breaker import get_circuit_breaker
+from core.circuit_breaker import (
+    create_genai_client,
+    generate_content_with_cascade,
+)
 
 # API officielle Base Adresse Nationale (géocodage sans clé API)
 BAN_SEARCH_URL: str = "https://api-adresse.data.gouv.fr/search/"
@@ -208,7 +211,7 @@ class LocationMatcher:
         self._api_key: str = resolved_key
         self.model_name: str = model_name or settings.gemini_model
         self._genai_client: genai.Client | None = (
-            genai.Client(api_key=self._api_key)
+            create_genai_client(self._api_key)
             if self._api_key and self._api_key != "DUMMY_KEY"
             else None
         )
@@ -488,42 +491,40 @@ class LocationMatcher:
 
         settings = get_settings()
         raw_models = settings.get_gemini_model_cascade(self.model_name)
-        breaker = get_circuit_breaker()
-        models = breaker.filter_available_models(raw_models)
+        try:
+            res = await generate_content_with_cascade(
+                client=self._genai_client,
+                models_cascade=raw_models,
+                contents=prompt,
+                config=config,
+                caller_tag="LocationMatcher",
+                verbose=False,
+            )
+            parsed: GeminiLocationCheck | None = None
+            if hasattr(res, "parsed") and isinstance(
+                res.parsed, GeminiLocationCheck
+            ):
+                parsed = res.parsed
+            elif res.text:
+                parsed = GeminiLocationCheck.model_validate_json(res.text)
 
-        for model_id in models:
-            try:
-                res = await self._genai_client.aio.models.generate_content(
-                    model=model_id,
-                    contents=prompt,
-                    config=config,
+            if parsed is not None:
+                dist = parsed.distance_km
+                allowed = bool(
+                    parsed.in_target_department
+                    and dist is not None
+                    and dist <= self.max_distance_km
                 )
-                parsed: GeminiLocationCheck | None = None
-                if hasattr(res, "parsed") and isinstance(
-                    res.parsed, GeminiLocationCheck
-                ):
-                    parsed = res.parsed
-                elif res.text:
-                    parsed = GeminiLocationCheck.model_validate_json(res.text)
-
-                if parsed is not None:
-                    dist = parsed.distance_km
-                    allowed = bool(
-                        parsed.in_target_department
-                        and dist is not None
-                        and dist <= self.max_distance_km
-                    )
-                    return {
-                        "allowed": allowed,
-                        "in_department": parsed.in_target_department,
-                        "distance_km": dist,
-                        "city": parsed.normalized_city or raw_location,
-                        "source": "gemini",
-                        "reason": parsed.reason,
-                    }
-            except Exception as err:
-                breaker.record_failure(model_id, err)
-                continue
+                return {
+                    "allowed": allowed,
+                    "in_department": parsed.in_target_department,
+                    "distance_km": dist,
+                    "city": parsed.normalized_city or raw_location,
+                    "source": "gemini",
+                    "reason": parsed.reason,
+                }
+        except Exception:
+            return None
 
         return None
 

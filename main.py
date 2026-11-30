@@ -524,6 +524,7 @@ class JobHunterOrchestrator:
         bot_only: bool = False,
         indeed: bool = False,
         update_profile: bool = False,
+        recheck_rejected: bool = False,
         interval_hours: float = 168.0,
         keywords: list[str] | None = None,
         locations: list[str] | None = None,
@@ -536,6 +537,7 @@ class JobHunterOrchestrator:
             bot_only: If True, only launch interactive Telegram bot.
             indeed: If True, launch visible Chrome for manual Indeed scrape.
             update_profile: If True, force profile.md regeneration from CV.
+            recheck_rejected: If True, requeue REJECTED offers as NEW.
             interval_hours: Hours between automated scraping cycles.
             keywords: Custom search keywords list.
             locations: Custom geographical locations list.
@@ -561,6 +563,12 @@ class JobHunterOrchestrator:
 
         # 2. Initialisation de la persistance SQLite
         await self.db.init_db()
+        if recheck_rejected:
+            requeued_count = await self.db.requeue_rejected_jobs()
+            print(
+                f"🔄 [Orchestrator] {requeued_count} offre(s) REJECTED "
+                "remise(s) en file (NEW) pour ré-évaluation."
+            )
 
         target_keywords = keywords or DEFAULT_KEYWORDS
         target_locations = locations or DEFAULT_LOCATIONS
@@ -670,6 +678,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Force profile.md regeneration from the latest CV in Profile/.",
     )
     parser.add_argument(
+        "--recheck-rejected",
+        action="store_true",
+        dest="recheck_rejected",
+        help="Reset REJECTED offers back to NEW for fresh Gemini evaluation.",
+    )
+    parser.add_argument(
         "--interval-hours",
         type=float,
         default=168.0,
@@ -704,6 +718,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 bot_only=args.bot_only,
                 indeed=args.indeed,
                 update_profile=args.update_profile,
+                recheck_rejected=args.recheck_rejected,
                 interval_hours=args.interval_hours,
                 limit_per_source=args.limit,
             )

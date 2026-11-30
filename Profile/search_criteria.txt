@@ -53,6 +53,7 @@ Alternance
 CDI
 CDD
 Intérim
+Stage
 
 
 [TARGET_COMPANIES]

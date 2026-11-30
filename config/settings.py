@@ -48,11 +48,14 @@ class Settings(BaseSettings):
     )
     gemini_fallback_models: list[str] = Field(
         default_factory=lambda: [
+            "gemini-3.7-flash",
             "gemini-3.5-flash",
-            "gemini-3.2-flash",
-            "gemini-3.1-flash",
-            "gemini-3.0-flash",
-            "gemini-2.0-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-3-flash-preview",
+            "gemini-flash-latest",
+            "gemini-flash-lite-latest",
         ],
         description="Fallback Gemini models cascade used on failure.",
     )
@@ -118,7 +121,11 @@ class Settings(BaseSettings):
             return [m.strip() for m in clean_str.split(",") if m.strip()]
         if isinstance(val, (list, tuple)):
             return [str(m).strip() for m in val if str(m).strip()]
-        return ["gemini-3.5-flash"]
+        return [
+            "gemini-3.7-flash",
+            "gemini-3.5-flash",
+            "gemini-flash-latest",
+        ]
 
     def get_gemini_model_cascade(
         self, primary_model: str | None = None

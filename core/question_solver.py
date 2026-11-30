@@ -1,6 +1,5 @@
 """Hybrid rule-based and LLM screening question solver for ATS forms."""
 
-import asyncio
 from pathlib import Path
 import re
 from typing import Any
@@ -10,7 +9,10 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from config.settings import get_settings
-from core.circuit_breaker import get_circuit_breaker
+from core.circuit_breaker import (
+    create_genai_client,
+    generate_content_with_cascade,
+)
 
 
 class QuestionAnswerResult(BaseModel):
@@ -83,7 +85,7 @@ class ScreeningQuestionSolver:
 
         # Client GenAI initialisé uniquement si une clé valide est présente
         self.client: genai.Client | None = (
-            genai.Client(api_key=self._api_key)
+            create_genai_client(self._api_key)
             if self._api_key and self._api_key != "DUMMY_KEY"
             else None
         )
@@ -346,49 +348,27 @@ class ScreeningQuestionSolver:
             system_instruction=system_instruction,
         )
 
-        breaker = get_circuit_breaker()
         raw_models = get_settings().get_gemini_model_cascade(
             self.model_name
         )
-        models_to_try = breaker.filter_available_models(raw_models)
+        try:
+            response = await generate_content_with_cascade(
+                client=self.client,
+                models_cascade=raw_models,
+                contents=user_prompt,
+                config=config,
+                caller_tag="QuestionSolver",
+            )
+            if hasattr(response, "parsed") and response.parsed:
+                parsed: Any = response.parsed
+                if isinstance(parsed, QuestionAnswerResult):
+                    return parsed
+                if isinstance(parsed, dict):
+                    return QuestionAnswerResult.model_validate(parsed)
 
-        for current_model in models_to_try:
-            for attempt in range(2):
-                try:
-                    response = await self.client.aio.models.generate_content(
-                        model=current_model,
-                        contents=user_prompt,
-                        config=config,
-                    )
-                    if hasattr(response, "parsed") and response.parsed:
-                        parsed: Any = response.parsed
-                        if isinstance(parsed, QuestionAnswerResult):
-                            return parsed
-                        if isinstance(parsed, dict):
-                            return QuestionAnswerResult.model_validate(parsed)
-
-                    if response.text:
-                        return QuestionAnswerResult.model_validate_json(
-                            response.text
-                        )
-                    return None
-                except Exception as err:
-                    quarantined = breaker.record_failure(current_model, err)
-                    if quarantined:
-                        break
-
-                    err_str = str(err)
-                    if (
-                        "503" in err_str
-                        or "429" in err_str
-                        or "UNAVAILABLE" in err_str
-                    ) and attempt < 1:
-                        await asyncio.sleep(1.0)
-                        continue
-                    print(
-                        f"⚠️ [QuestionSolver] Échec sur '{current_model}' "
-                        f"({err}), bascule sur le modèle suivant..."
-                    )
-                    break
+            if response.text:
+                return QuestionAnswerResult.model_validate_json(response.text)
+        except Exception:
+            return None
 
         return None

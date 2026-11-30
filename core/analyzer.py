@@ -1,6 +1,5 @@
 """LLM-based job match analysis module using Google GenAI SDK."""
 
-import asyncio
 from pathlib import Path
 from typing import Any
 from google import genai
@@ -9,7 +8,10 @@ from pydantic import BaseModel, Field
 
 from config.criteria import parse_search_criteria_file
 from config.settings import get_settings
-from core.circuit_breaker import get_circuit_breaker
+from core.circuit_breaker import (
+    create_genai_client,
+    generate_content_with_cascade,
+)
 
 
 class JobAnalysisResult(BaseModel):
@@ -123,8 +125,10 @@ class JobAnalyzer:
                     "interim",
                 ]
 
-        # Initialisation du client Google GenAI
-        self.client = genai.Client(api_key=self._api_key or "DUMMY_KEY")
+        # Initialisation du client Google GenAI avec timeout et sans retry caché
+        self.client: genai.Client = create_genai_client(
+            self._api_key or "DUMMY_KEY"
+        )
 
     def _build_system_instruction(self) -> str:
         """Construct system instructions embedding the candidate profile.
@@ -225,68 +229,29 @@ class JobAnalyzer:
             system_instruction=self._build_system_instruction(),
         )
 
-        breaker = get_circuit_breaker()
         raw_models = get_settings().get_gemini_model_cascade(
             self.model_name
         )
-        models_to_try = breaker.filter_available_models(raw_models)
-
-        if not models_to_try:
-            raise RuntimeError(
-                "All configured Gemini models are currently "
-                "quarantined or exhausted."
-            )
-
-        last_err: Exception | None = None
-        for current_model in models_to_try:
-            for attempt in range(2):
-                try:
-                    # Appel asynchrone non-bloquant à l'API Gemini Flash
-                    response = await self.client.aio.models.generate_content(
-                        model=current_model,
-                        contents=user_prompt,
-                        config=config,
-                    )
-
-                    # Traitement de l'objet parsé ou validation du texte brut JSON
-                    if hasattr(response, "parsed") and response.parsed is not None:
-                        parsed_result: Any = response.parsed
-                        if isinstance(parsed_result, JobAnalysisResult):
-                            return parsed_result
-                        if isinstance(parsed_result, dict):
-                            return JobAnalysisResult.model_validate(parsed_result)
-
-                    if response.text:
-                        return JobAnalysisResult.model_validate_json(response.text)
-
-                    raise RuntimeError("Gemini returned an empty response body.")
-
-                except Exception as err:
-                    last_err = err
-                    quarantined = breaker.record_failure(current_model, err)
-                    if quarantined:
-                        # Modèle mort ou inexistant : passage immédiat au suivant
-                        break
-
-                    err_str = str(err)
-                    if (
-                        "503" in err_str
-                        or "429" in err_str
-                        or "UNAVAILABLE" in err_str
-                    ) and attempt < 1:
-                        await asyncio.sleep(1.5)
-                        continue
-
-                    # Passe au modèle alternatif en cas d'erreur de charge
-                    print(
-                        f"⚠️ [JobAnalyzer] Échec sur '{current_model}' ({err}), "
-                        "bascule sur le modèle suivant..."
-                    )
-                    break
-
-        raise RuntimeError(
-            f"Failed to evaluate job posting after retries: {last_err}"
+        response = await generate_content_with_cascade(
+            client=self.client,
+            models_cascade=raw_models,
+            contents=user_prompt,
+            config=config,
+            caller_tag="JobAnalyzer",
         )
+
+        # Traitement de l'objet parsé ou validation du texte brut JSON
+        if hasattr(response, "parsed") and response.parsed is not None:
+            parsed_result: Any = response.parsed
+            if isinstance(parsed_result, JobAnalysisResult):
+                return parsed_result
+            if isinstance(parsed_result, dict):
+                return JobAnalysisResult.model_validate(parsed_result)
+
+        if response.text:
+            return JobAnalysisResult.model_validate_json(response.text)
+
+        raise RuntimeError("Gemini returned an empty response body.")
 
     async def evaluate_and_decide_status(
         self,
