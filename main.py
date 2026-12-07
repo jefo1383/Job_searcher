@@ -609,7 +609,9 @@ class JobHunterOrchestrator:
 
         updater = telegram_app.updater
         if updater is not None:
-            await updater.start_polling()
+            await updater.start_polling(
+                error_callback=self.bot.handle_polling_error
+            )
 
         print("🤖 [Orchestrator] Bot Telegram en écoute active (Long Polling).")
 

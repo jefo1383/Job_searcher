@@ -6,7 +6,7 @@ import html
 from pathlib import Path
 import re
 import unicodedata
-from typing import Any
+from typing import Any, Final
 from telegram import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -15,6 +15,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
+from telegram.error import NetworkError, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -26,6 +27,7 @@ from telegram.ext import (
 from automation.browser_runner import BrowserRunner, CandidateDetails
 from config.settings import get_settings
 from core.analyzer import JobAnalysisResult
+from core.circuit_breaker import format_error_detail
 from core.generator import (
     JobGenerator,
     TailoredApplication,
@@ -39,6 +41,10 @@ from scrapers.la_bonne_alternance import (
     LaBonneAlternanceScraper,
     SpontaneousRecruiter,
 )
+
+# Paramètres réglables de tolérance réseau pour l'API Telegram
+TELEGRAM_CONNECT_TIMEOUT_SECONDS: Final[float] = 15.0
+TELEGRAM_READ_TIMEOUT_SECONDS: Final[float] = 30.0
 
 # Ordre d'affichage et libellés des catégories de contrat pour /pending
 CONTRACT_CATEGORY_ORDER: tuple[str, ...] = (
@@ -183,10 +189,14 @@ class JobHunterBot:
         self._indeed_ready_event: asyncio.Event | None = None
         self._indeed_cancelled: bool = False
 
-        # Construction de l'application Telegram avec initialisation de la base
+        # Construction de l'application Telegram avec timeouts étendus et init DB
         self.application: Application[Any, Any, Any, Any, Any, Any] = (
             ApplicationBuilder()
             .token(resolved_token)
+            .connect_timeout(TELEGRAM_CONNECT_TIMEOUT_SECONDS)
+            .read_timeout(TELEGRAM_READ_TIMEOUT_SECONDS)
+            .get_updates_connect_timeout(TELEGRAM_CONNECT_TIMEOUT_SECONDS)
+            .get_updates_read_timeout(TELEGRAM_READ_TIMEOUT_SECONDS)
             .post_init(self._post_init)
             .build()
         )
@@ -246,7 +256,22 @@ class JobHunterBot:
             update: Object representing the update that caused error.
             context: Context containing the exception.
         """
-        print(f"⚠️ Telegram bot error: {context.error}")
+        print(f"⚠️ Telegram bot error: {format_error_detail(context.error)}")
+
+    def handle_polling_error(self, error: TelegramError) -> None:
+        """Log transient Telegram polling network failures concisely.
+
+        Args:
+            error: TelegramError raised during update polling.
+        """
+        detail = format_error_detail(error)
+        if isinstance(error, NetworkError):
+            print(
+                f"⚠️ [Telegram] Erreur réseau temporaire ({detail}), "
+                "nouvelle tentative automatique..."
+            )
+            return
+        print(f"⚠️ [Telegram] Erreur polling ({detail}).")
 
     def _is_authorized(self, user_chat_id: int) -> bool:
         """Verify whether an incoming request originates from authorized user.
